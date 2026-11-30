@@ -20,6 +20,23 @@ const SYS_DEMOD_CTL_1 = 0x300b;
 
 const RTL_XTAL_FREQ = 28_800_000;
 
+// Default 16-tap symmetric FIR filter coefficients from librtlsdr
+const FIR_DEFAULT = [
+  -54, -36, -41, -40, -32, -14, 14, 53,
+  101, 156, 215, 273, 327, 372, 404, 421,
+];
+
+// Initial shadow register array (0x05..0x1f) for Rafael Micro R820T / R820T2 / R828D
+const R82XX_INIT_ARRAY = new Uint8Array([
+  0x83, 0x32, 0x75,       // 0x05 - 0x07
+  0xc0, 0x40, 0xd6, 0x6c, // 0x08 - 0x0b
+  0xf5, 0x63, 0x75, 0x68, // 0x0c - 0x0f
+  0x6c, 0x83, 0x80, 0x00, // 0x10 - 0x13
+  0x0f, 0x00, 0xc0, 0x30, // 0x14 - 0x17
+  0x48, 0xcc, 0x60, 0x00, // 0x18 - 0x1b
+  0x54, 0xae, 0x4a, 0xc0, // 0x1c - 0x1f
+]);
+
 export interface WebUsbDevice {
   vendorId: number;
   productId: number;
@@ -30,6 +47,7 @@ export interface WebUsbDevice {
   configuration: unknown;
   open: () => Promise<void>;
   close: () => Promise<void>;
+  reset?: () => Promise<void>;
   selectConfiguration: (configurationValue: number) => Promise<void>;
   claimInterface: (interfaceNumber: number) => Promise<void>;
   releaseInterface: (interfaceNumber: number) => Promise<void>;
@@ -42,7 +60,7 @@ export interface WebUsbDevice {
       index: number;
     },
     data?: BufferSource,
-  ) => Promise<{ status: string }>;
+  ) => Promise<{ status: string; bytesWritten?: number }>;
   controlTransferIn: (
     setup: {
       requestType: 'vendor' | 'standard' | 'class';
@@ -70,6 +88,8 @@ export interface WebUsbDeviceHandle {
 export class Rtl2832uController {
   private device: WebUsbDevice;
   private tuner: Exclude<RtlTunerType, 'AUTO'> = 'R820T2';
+  private r82Shadow = new Uint8Array(R82XX_INIT_ARRAY);
+  private claimed = false;
   private streaming = false;
   private abortController: AbortController | null = null;
 
@@ -82,7 +102,8 @@ export class Rtl2832uController {
   }
 
   private async ctrlWrite(block: number, addr: number, data: Uint8Array): Promise<void> {
-    await this.device.controlTransferOut(
+    const payload = new Uint8Array(data);
+    const res = await this.device.controlTransferOut(
       {
         requestType: 'vendor',
         recipient: 'device',
@@ -90,8 +111,11 @@ export class Rtl2832uController {
         value: addr,
         index: (block << 8) | 0x10,
       },
-      data.buffer as ArrayBuffer,
+      payload.buffer,
     );
+    if (res.status && res.status !== 'ok') {
+      throw new Error(`USB controlTransferOut status: ${res.status}`);
+    }
   }
 
   private async ctrlRead(block: number, addr: number, len: number): Promise<Uint8Array> {
@@ -105,10 +129,15 @@ export class Rtl2832uController {
       },
       len,
     );
-    return res.data ? new Uint8Array(res.data.buffer) : new Uint8Array(len);
+    if (res.status && res.status !== 'ok') {
+      throw new Error(`USB controlTransferIn status: ${res.status}`);
+    }
+    return res.data
+      ? new Uint8Array(res.data.buffer, res.data.byteOffset, res.data.byteLength)
+      : new Uint8Array(len);
   }
 
-  private async writeReg(block: number, addr: number, val: number, len: number): Promise<void> {
+  private async writeReg(block: number, addr: number, val: number, len: 1 | 2): Promise<void> {
     const buf = new Uint8Array(len);
     if (len === 1) {
       buf[0] = val & 0xff;
@@ -119,13 +148,36 @@ export class Rtl2832uController {
     await this.ctrlWrite(block, addr, buf);
   }
 
-  private async readReg(block: number, addr: number, len: number): Promise<number> {
+  private async readReg(block: number, addr: number, len: 1 | 2): Promise<number> {
     const data = await this.ctrlRead(block, addr, len);
     if (len === 1) return data[0] ?? 0;
     return ((data[1] ?? 0) << 8) | (data[0] ?? 0);
   }
 
-  private async writeDemodReg(page: number, addr: number, val: number, len: number): Promise<void> {
+  // librtlsdr rtlsdr_demod_read_reg: index = page, wValue = (addr << 8) | 0x20
+  private async readDemodReg(page: number, addr: number, len: 1 | 2): Promise<number> {
+    const res = await this.device.controlTransferIn(
+      {
+        requestType: 'vendor',
+        recipient: 'device',
+        request: 0,
+        value: (addr << 8) | 0x20,
+        index: page,
+      },
+      len,
+    );
+    if (res.status && res.status !== 'ok') {
+      throw new Error(`Demod read status: ${res.status}`);
+    }
+    const data = res.data
+      ? new Uint8Array(res.data.buffer, res.data.byteOffset, res.data.byteLength)
+      : new Uint8Array(len);
+    if (len === 1) return data[0] ?? 0;
+    return ((data[1] ?? 0) << 8) | (data[0] ?? 0);
+  }
+
+  // librtlsdr rtlsdr_demod_write_reg: index = 0x10 | page, wValue = (addr << 8) | 0x20
+  private async writeDemodReg(page: number, addr: number, val: number, len: 1 | 2): Promise<void> {
     const buf = new Uint8Array(len);
     if (len === 1) {
       buf[0] = val & 0xff;
@@ -133,8 +185,20 @@ export class Rtl2832uController {
       buf[0] = (val >> 8) & 0xff;
       buf[1] = val & 0xff;
     }
-    await this.ctrlWrite(page, (addr << 8) | 0x20, buf);
-    await this.ctrlRead(0x0a, 0x01, 1);
+    const res = await this.device.controlTransferOut(
+      {
+        requestType: 'vendor',
+        recipient: 'device',
+        request: 0,
+        value: (addr << 8) | 0x20,
+        index: 0x10 | page,
+      },
+      buf.buffer,
+    );
+    if (res.status && res.status !== 'ok') {
+      throw new Error(`Demod write status: ${res.status}`);
+    }
+    await this.readDemodReg(0x0a, 0x01, 1);
   }
 
   private async setI2cRepeater(on: boolean): Promise<void> {
@@ -147,18 +211,97 @@ export class Rtl2832uController {
     return res[0] ?? 0;
   }
 
+  private async i2cReadDirect(i2cAddr: number, len: number): Promise<Uint8Array> {
+    return this.ctrlRead(BLOCK_I2C, i2cAddr, len);
+  }
+
   private async i2cWriteReg(i2cAddr: number, reg: number, val: number): Promise<void> {
     await this.ctrlWrite(BLOCK_I2C, i2cAddr, new Uint8Array([reg, val]));
   }
 
-  public async initialize(preferredTuner: RtlTunerType = 'AUTO'): Promise<Exclude<RtlTunerType, 'AUTO'>> {
+  private async i2cWriteArray(i2cAddr: number, startReg: number, values: Uint8Array): Promise<void> {
+    // RTL2832U I2C repeater FIFO supports max 8 bytes per transfer (1 reg byte + 7 data bytes)
+    const maxDataPerMsg = 7;
+    for (let offset = 0; offset < values.length; offset += maxDataPerMsg) {
+      const chunk = values.subarray(offset, offset + maxDataPerMsg);
+      const payload = new Uint8Array(chunk.length + 1);
+      payload[0] = startReg + offset;
+      payload.set(chunk, 1);
+      await this.ctrlWrite(BLOCK_I2C, i2cAddr, payload);
+    }
+  }
+
+  private async setFir(): Promise<void> {
+    const fir = new Uint8Array(20);
+    for (let i = 0; i < 8; i++) {
+      fir[i] = FIR_DEFAULT[i] & 0xff;
+    }
+    for (let i = 0; i < 8; i += 2) {
+      const val0 = FIR_DEFAULT[8 + i];
+      const val1 = FIR_DEFAULT[8 + i + 1];
+      const base = 8 + (i * 3) / 2;
+      fir[base] = (val0 >> 4) & 0xff;
+      fir[base + 1] = ((val0 << 4) & 0xf0) | ((val1 >> 8) & 0x0f);
+      fir[base + 2] = val1 & 0xff;
+    }
+    for (let i = 0; i < fir.length; i++) {
+      await this.writeDemodReg(1, 0x1c + i, fir[i], 1);
+    }
+  }
+
+  private async initR82xxTuner(): Promise<void> {
+    const profile = TUNER_PROFILES[this.tuner];
+    this.r82Shadow = new Uint8Array(R82XX_INIT_ARRAY);
+    await this.setI2cRepeater(true);
+    try {
+      await this.i2cWriteArray(profile.i2cAddr, 0x05, this.r82Shadow);
+      // Set IF frequency to 3.57 MHz and standard R82xx bandwidth/clock registers
+      await this.r82WriteMasked(profile.i2cAddr, 0x0a, 0x10, 0x0f);
+      await this.r82WriteMasked(profile.i2cAddr, 0x0b, 0x0b, 0xef);
+    } finally {
+      await this.setI2cRepeater(false);
+    }
+  }
+
+  private async r82WriteMasked(i2cAddr: number, reg: number, val: number, mask: number): Promise<void> {
+    const idx = reg - 0x05;
+    if (idx < 0 || idx >= this.r82Shadow.length) {
+      await this.i2cWriteReg(i2cAddr, reg, val);
+      return;
+    }
+    const next = (this.r82Shadow[idx] & ~mask) | (val & mask);
+    this.r82Shadow[idx] = next;
+    await this.i2cWriteReg(i2cAddr, reg, next);
+  }
+
+  public async openAndClaim(): Promise<void> {
     if (!this.device.opened) {
       await this.device.open();
+      this.claimed = false;
     }
     if (this.device.configuration === null) {
       await this.device.selectConfiguration(1);
     }
-    await this.device.claimInterface(0);
+    if (!this.claimed) {
+      await this.device.claimInterface(0);
+      this.claimed = true;
+    }
+  }
+
+  public async initialize(preferredTuner: RtlTunerType = 'AUTO'): Promise<Exclude<RtlTunerType, 'AUTO'>> {
+    await this.openAndClaim();
+
+    // Dummy write check matching librtlsdr rtlsdr_open; reset USB device if stale
+    try {
+      await this.writeReg(BLOCK_USB, USB_SYSCTL, 0x09, 1);
+    } catch {
+      if (typeof this.device.reset === 'function') {
+        await this.device.reset();
+        this.claimed = false;
+        await this.openAndClaim();
+      }
+      await this.writeReg(BLOCK_USB, USB_SYSCTL, 0x09, 1);
+    }
 
     // Baseband initialization sequence (librtlsdr init_baseband)
     await this.writeReg(BLOCK_USB, USB_SYSCTL, 0x09, 1);
@@ -170,10 +313,24 @@ export class Rtl2832uController {
 
     await this.writeDemodReg(1, 0x01, 0x14, 1);
     await this.writeDemodReg(1, 0x01, 0x10, 1);
+
     await this.writeDemodReg(1, 0x15, 0x00, 1);
-    await this.writeDemodReg(1, 0x16, 0x00, 2);
-    await this.writeDemodReg(1, 0x19, 0x05, 1);
-    await this.writeDemodReg(0, 0x19, 0x25, 1);
+    await this.writeDemodReg(1, 0x16, 0x0000, 2);
+    for (let i = 0; i < 6; i++) {
+      await this.writeDemodReg(1, 0x16 + i, 0x00, 1);
+    }
+
+    await this.setFir();
+
+    await this.writeDemodReg(0, 0x19, 0x05, 1);
+    await this.writeDemodReg(1, 0x93, 0xf0, 1);
+    await this.writeDemodReg(1, 0x94, 0x0f, 1);
+    await this.writeDemodReg(1, 0x11, 0x00, 1);
+    await this.writeDemodReg(1, 0x04, 0x00, 1);
+    await this.writeDemodReg(0, 0x61, 0x60, 1);
+    await this.writeDemodReg(0, 0x06, 0x80, 1);
+    await this.writeDemodReg(1, 0xb1, 0x1b, 1);
+    await this.writeDemodReg(0, 0x0d, 0x83, 1);
 
     // Probe connected RF tuner over I2C repeater
     if (preferredTuner !== 'AUTO') {
@@ -182,13 +339,14 @@ export class Rtl2832uController {
       this.tuner = await this.probeTuner();
     }
 
-    // Configure IF frequency for R820T / R820T2 / R828D (3.57 MHz IF) or Zero-IF for E4000/FCxxxx
+    // Configure IF frequency and tuner init
     if (this.tuner === 'R820T' || this.tuner === 'R820T2' || this.tuner === 'R828D') {
       await this.setIfFreq(3_570_000);
-      await this.writeDemodReg(1, 0xb1, 0x1a, 1);
+      await this.writeDemodReg(1, 0x15, 0x01, 1); // Spectrum inversion for R82xx low-side IF
+      await this.initR82xxTuner();
     } else {
       await this.setIfFreq(0);
-      await this.writeDemodReg(1, 0xb1, 0x1b, 1);
+      await this.writeDemodReg(1, 0x15, 0x00, 1);
     }
 
     return this.tuner;
@@ -197,15 +355,27 @@ export class Rtl2832uController {
   private async probeTuner(): Promise<Exclude<RtlTunerType, 'AUTO'>> {
     await this.setI2cRepeater(true);
     try {
-      const order: Array<Exclude<RtlTunerType, 'AUTO' | 'DIRECT_SAMPLING'>> = [
-        'R820T2',
-        'R828D',
+      // R820T / R820T2 (0x34) and R828D (0x74) return chip ID 0x69 directly from reg 0x00
+      for (const candidate of ['R820T2', 'R828D'] as const) {
+        try {
+          const profile = TUNER_PROFILES[candidate];
+          const r82Data = await this.i2cReadDirect(profile.i2cAddr, 1);
+          const chipId = r82Data[0] ?? 0;
+          if (profile.expectedChipIds.includes(chipId)) {
+            return candidate;
+          }
+        } catch {
+          // Tuner not present at this I2C address
+        }
+      }
+
+      const legacyOrder: Array<Exclude<RtlTunerType, 'AUTO' | 'DIRECT_SAMPLING' | 'R820T' | 'R820T2' | 'R828D'>> = [
         'E4000',
         'FC0013',
         'FC0012',
         'FC2580',
       ];
-      for (const candidate of order) {
+      for (const candidate of legacyOrder) {
         const profile = TUNER_PROFILES[candidate];
         try {
           const val = await this.i2cReadReg(profile.i2cAddr, profile.chipIdReg);
@@ -236,7 +406,6 @@ export class Rtl2832uController {
 
     await this.writeDemodReg(1, 0x9f, (rsampRatio >> 16) & 0xffff, 2);
     await this.writeDemodReg(1, 0xa1, rsampRatio & 0xffff, 2);
-    // Reset demodulator after changing rate
     await this.writeDemodReg(1, 0x01, 0x14, 1);
     await this.writeDemodReg(1, 0x01, 0x10, 1);
   }
@@ -261,7 +430,6 @@ export class Rtl2832uController {
       if (this.tuner === 'R820T' || this.tuner === 'R820T2' || this.tuner === 'R828D') {
         await this.tuneR82xxPll(targetRf + 3_570_000);
       } else {
-        // Basic I2C write placeholder for legacy tuners (E4000 / FC0012 / FC0013 / FC2580)
         const profile = TUNER_PROFILES[this.tuner];
         const mhz = Math.round(targetRf / 1_000_000) & 0xff;
         await this.i2cWriteReg(profile.i2cAddr, 0x0a, mhz);
@@ -288,10 +456,11 @@ export class Rtl2832uController {
     const ni = Math.floor((nint - 13) / 4);
     const si = (nint - 13) % 4;
 
-    await this.i2cWriteReg(i2c, 0x10, (divNum << 5) | 0x10);
-    await this.i2cWriteReg(i2c, 0x14, (si << 6) | (ni & 0x3f));
-    await this.i2cWriteReg(i2c, 0x15, sdm & 0xff);
-    await this.i2cWriteReg(i2c, 0x16, (sdm >> 8) & 0xff);
+    await this.r82WriteMasked(i2c, 0x10, divNum << 5, 0xe0);
+    await this.r82WriteMasked(i2c, 0x12, sdm === 0 ? 0x08 : 0x00, 0x08);
+    await this.r82WriteMasked(i2c, 0x14, (si << 6) | (ni & 0x3f), 0xff);
+    await this.r82WriteMasked(i2c, 0x15, sdm & 0xff, 0xff);
+    await this.r82WriteMasked(i2c, 0x16, (sdm >> 8) & 0xff, 0xff);
   }
 
   public async setTunerGain(gainMode: 'manual' | 'agc', gainDb: number): Promise<void> {
@@ -302,14 +471,14 @@ export class Rtl2832uController {
     await this.setI2cRepeater(true);
     try {
       if (gainMode === 'agc') {
-        await this.i2cWriteReg(profile.i2cAddr, 0x05, 0x00); // LNA Auto
-        await this.i2cWriteReg(profile.i2cAddr, 0x07, 0x10); // Mixer Auto
+        await this.r82WriteMasked(profile.i2cAddr, 0x05, 0x00, 0x1f); // LNA Auto
+        await this.r82WriteMasked(profile.i2cAddr, 0x07, 0x10, 0x1f); // Mixer Auto
       } else {
         const idx = Math.max(0, Math.min(28, Math.round((gainDb / 49.6) * 28)));
         const lnaGain = Math.min(15, Math.floor(idx * 0.55));
         const mixerGain = Math.min(15, idx - lnaGain);
-        await this.i2cWriteReg(profile.i2cAddr, 0x05, 0x10 | lnaGain);
-        await this.i2cWriteReg(profile.i2cAddr, 0x07, mixerGain);
+        await this.r82WriteMasked(profile.i2cAddr, 0x05, 0x10 | lnaGain, 0x1f);
+        await this.r82WriteMasked(profile.i2cAddr, 0x07, mixerGain, 0x1f);
       }
     } finally {
       await this.setI2cRepeater(false);
@@ -323,16 +492,14 @@ export class Rtl2832uController {
   public async setDirectSampling(mode: DirectSamplingMode): Promise<void> {
     if (mode === 0) {
       await this.writeDemodReg(0, 0x05, 0x00, 1);
-      await this.writeDemodReg(1, 0x15, 0x00, 1);
+      await this.writeDemodReg(1, 0x15, this.tuner === 'R820T' || this.tuner === 'R820T2' || this.tuner === 'R828D' ? 0x01 : 0x00, 1);
     } else {
-      // Enable I (1) or Q (2) direct ADC sampling
       await this.writeDemodReg(0, 0x05, mode === 1 ? 0x01 : 0x02, 1);
       await this.writeDemodReg(1, 0x15, 0x01, 1);
     }
   }
 
   public async setBiasTee(enabled: boolean): Promise<void> {
-    // RTL-SDR Blog V3 / V4 uses GPIO0 for 4.5V Bias-T
     const gpd = await this.readReg(BLOCK_SYS, SYS_GPD, 1);
     await this.writeReg(BLOCK_SYS, SYS_GPD, gpd & ~0x01, 1);
     const gpoe = await this.readReg(BLOCK_SYS, SYS_GPOE, 1);
@@ -356,7 +523,7 @@ export class Rtl2832uController {
         try {
           const result = await this.device.transferIn(1, 16384);
           if (result.status === 'ok' && result.data && result.data.byteLength > 0) {
-            onIqBytes(new Uint8Array(result.data.buffer));
+            onIqBytes(new Uint8Array(result.data.buffer, result.data.byteOffset, result.data.byteLength));
           }
         } catch (err) {
           if (this.streaming) {
@@ -418,13 +585,23 @@ export async function connectRtlSdrViaWebUsb(
     const known = lookupUsbModelName(usbDevice.vendorId, usbDevice.productId);
     const controller = new Rtl2832uController(usbDevice);
 
+    try {
+      await controller.openAndClaim();
+    } catch (claimErr) {
+      const msg = claimErr instanceof Error ? claimErr.message : String(claimErr);
+      return {
+        error: `Dispositivo reconocido (${usbDevice.productName || known?.name || 'RTL2832U'}), pero el sistema operativo bloqueó la interfaz USB (${msg}). En Windows instala el driver WinUSB con Zadig; en Linux descarga el módulo dvb_usb_rtl28xxu.`,
+      };
+    }
+
     let detectedTuner: Exclude<RtlTunerType, 'AUTO'> = known?.likelyTuner || 'R820T2';
     try {
       detectedTuner = await controller.initialize(preferredTuner);
     } catch (initErr) {
       const msg = initErr instanceof Error ? initErr.message : String(initErr);
+      await controller.close();
       return {
-        error: `Dispositivo reconocido (${usbDevice.productName || known?.name || 'RTL2832U'}), pero el sistema operativo bloqueó la interfaz USB (${msg}). En Windows instala el driver WinUSB con Zadig; en Linux descarga el módulo dvb_usb_rtl28xxu.`,
+        error: `Interfaz USB abierta (${usbDevice.productName || known?.name || 'RTL2832U'}), pero falló la inicialización de registros del demodulador (${msg}). Desconecta y reconecta el receptor o usa un puerto USB directo.`,
       };
     }
 
