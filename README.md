@@ -1,11 +1,24 @@
-<div align="center">
+# SDR-Diablo Beta
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+Receptor de radio **RTL-SDR** con analizador de espectro FFT y cascada en tiempo real, arquitectura **Multi-VFO**, **Gestor de Frecuencias**, decodificación de sincronismo digital (**DMR, P25, TETRA, POCSAG**) e interfaz personalizable para dispositivos móviles.
 
-  <h1>Built with AI Studio</h2>
+## Compatibilidad de Hardware y Drivers
+- **Conexión directa WebUSB (`RTL2832U`)** y **puente de red (`rtl_tcp` / `SDR++ Server` WebSocket)**.
+- Perfiles y drivers para sintonizadores: **R820T, R820T2 / R860 (RTL-SDR Blog V3 / NESDR), R828D (RTL-SDR Blog V4 con upconverter HF), E4000, FC0012, FC0013, FC2580** y **Muestreo Directo ADC (HF 0.5–28.8 MHz)**.
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+---
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Despliegue en GitHub (GitHub Pages + Actions)
 
-</div>
+1. Sube este repositorio a GitHub (`main` o `master`).
+2. En tu repositorio ve a **Settings → Pages → Build and deployment → Source** y selecciona **GitHub Actions**.
+3. El flujo `.github/workflows/pages.yml` compilará automáticamente la aplicación (`dist/`) y la publicará sin errores en tu URL de GitHub Pages.
+4. El flujo `.github/workflows/ci-cd.yml` valida `npm run lint`, `npm run build` y la verificación del servidor en cada `push` o `pull_request`.
+
+## Ejecución Local
+```bash
+npm install
+npm run build
+npm start
+```
+Disponible en `http://localhost:3000`.

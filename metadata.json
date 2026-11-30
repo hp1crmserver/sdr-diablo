@@ -1,0 +1,6 @@
+{
+  "name": "EspectroSDR",
+  "description": "Receptor RTL-SDR multi-modelo con analizador de espectro FFT en tiempo real, multi-VFO, gestor de frecuencias y decodificador DMR, P25, TETRA y POCSAG.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

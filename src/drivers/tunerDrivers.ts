@@ -1,0 +1,142 @@
+import { RtlTunerType, TunerProfile } from '../types/sdr';
+
+// Authentic tuner specifications, I2C addresses, chip IDs, frequency limits, and discrete gain tables
+export const TUNER_PROFILES: Record<Exclude<RtlTunerType, 'AUTO'>, TunerProfile> = {
+  R820T: {
+    type: 'R820T',
+    label: 'Rafael Micro R820T',
+    i2cAddr: 0x34,
+    chipIdReg: 0x00,
+    expectedChipIds: [0x69],
+    minFreqHz: 24_000_000,
+    maxFreqHz: 1_766_000_000,
+    gainStepsDb: [
+      0.0, 0.9, 1.4, 2.7, 3.7, 7.7, 8.7, 12.5, 14.4, 15.7, 16.6, 19.7, 20.7,
+      22.9, 25.4, 28.0, 29.7, 32.8, 33.8, 36.4, 37.2, 38.6, 40.2, 42.1, 43.4,
+      43.9, 44.5, 48.0, 49.6,
+    ],
+    supportsOffsetTuning: false,
+    supportsDirectSampling: true,
+    notes: 'Sintonizador clásico VHF/UHF/L-Band (24–1766 MHz). Soporta muestreo directo HF.',
+  },
+  R820T2: {
+    type: 'R820T2',
+    label: 'Rafael Micro R820T2 / R860 (RTL-SDR Blog V3 / NESDR)',
+    i2cAddr: 0x34,
+    chipIdReg: 0x00,
+    expectedChipIds: [0x69],
+    minFreqHz: 24_000_000,
+    maxFreqHz: 1_766_000_000,
+    gainStepsDb: [
+      0.0, 0.9, 1.4, 2.7, 3.7, 7.7, 8.7, 12.5, 14.4, 15.7, 16.6, 19.7, 20.7,
+      22.9, 25.4, 28.0, 29.7, 32.8, 33.8, 36.4, 37.2, 38.6, 40.2, 42.1, 43.4,
+      43.9, 44.5, 48.0, 49.6,
+    ],
+    supportsOffsetTuning: false,
+    supportsDirectSampling: true,
+    notes: 'Mejor sensibilidad en UHF y menor ruido que R820T. Compatible con Bias-T GPIO0 (V3).',
+  },
+  R828D: {
+    type: 'R828D',
+    label: 'Rafael Micro R828D (RTL-SDR Blog V4 / Astrometa)',
+    i2cAddr: 0x74,
+    chipIdReg: 0x00,
+    expectedChipIds: [0x69],
+    minFreqHz: 500_000, // Con upconverter integrado en Blog V4
+    maxFreqHz: 1_766_000_000,
+    gainStepsDb: [
+      0.0, 0.9, 1.4, 2.7, 3.7, 7.7, 8.7, 12.5, 14.4, 15.7, 16.6, 19.7, 20.7,
+      22.9, 25.4, 28.0, 29.7, 32.8, 33.8, 36.4, 37.2, 38.6, 40.2, 42.1, 43.4,
+      43.9, 44.5, 48.0, 49.6,
+    ],
+    supportsOffsetTuning: false,
+    supportsDirectSampling: false,
+    hasHfUpconverter: true,
+    notes: 'Incluye conmutación triplexada y upconverter HF +28.8 MHz en RTL-SDR Blog V4.',
+  },
+  E4000: {
+    type: 'E4000',
+    label: 'Elonics E4000',
+    i2cAddr: 0xc8,
+    chipIdReg: 0x02,
+    expectedChipIds: [0x40],
+    minFreqHz: 52_000_000,
+    maxFreqHz: 2_200_000_000,
+    gapMinHz: 1_100_000_000,
+    gapMaxHz: 1_250_000_000,
+    gainStepsDb: [
+      -1.0, 1.5, 4.0, 6.5, 9.0, 11.5, 14.0, 16.5, 19.0, 21.5, 24.0, 29.0, 34.0,
+      42.0,
+    ],
+    supportsOffsetTuning: true,
+    supportsDirectSampling: true,
+    notes: 'Cobertura extendida hasta 2.2 GHz (con brecha 1.1–1.25 GHz). Usa Offset Tuning I/Q.',
+  },
+  FC0012: {
+    type: 'FC0012',
+    label: 'Fitipower FC0012',
+    i2cAddr: 0xc6,
+    chipIdReg: 0x00,
+    expectedChipIds: [0xa1],
+    minFreqHz: 22_000_000,
+    maxFreqHz: 948_600_000,
+    gainStepsDb: [-9.9, -4.0, 7.1, 17.9, 19.2],
+    supportsOffsetTuning: true,
+    supportsDirectSampling: true,
+    notes: 'Sintonizador VHF/UHF (22–948.6 MHz) con 5 pasos de ganancia LNA.',
+  },
+  FC0013: {
+    type: 'FC0013',
+    label: 'Fitipower FC0013',
+    i2cAddr: 0xc6,
+    chipIdReg: 0x00,
+    expectedChipIds: [0xa3],
+    minFreqHz: 22_000_000,
+    maxFreqHz: 1_100_000_000,
+    gainStepsDb: [
+      -9.9, -7.3, -6.5, -6.3, -6.0, -5.8, -5.4, 5.8, 6.1, 6.3, 6.5, 6.7, 6.8,
+      7.0, 7.1, 17.9, 18.1, 18.2, 18.4, 18.6, 18.8, 19.1, 19.7,
+    ],
+    supportsOffsetTuning: true,
+    supportsDirectSampling: true,
+    notes: 'Sintonizador VHF/UHF extendido (22–1100 MHz).',
+  },
+  FC2580: {
+    type: 'FC2580',
+    label: 'FCI FC2580',
+    i2cAddr: 0xac,
+    chipIdReg: 0x01,
+    expectedChipIds: [0x56, 0x5a],
+    minFreqHz: 146_000_000,
+    maxFreqHz: 924_000_000,
+    gapMinHz: 308_000_000,
+    gapMaxHz: 438_000_000,
+    gainStepsDb: [0.0, 12.0, 24.0, 36.0],
+    supportsOffsetTuning: true,
+    supportsDirectSampling: true,
+    notes: 'Bandas 146–308 MHz y 438–924 MHz.',
+  },
+  DIRECT_SAMPLING: {
+    type: 'DIRECT_SAMPLING',
+    label: 'RTL2832U Muestreo Directo ADC (HF)',
+    i2cAddr: 0x00,
+    chipIdReg: 0x00,
+    expectedChipIds: [],
+    minFreqHz: 500_000,
+    maxFreqHz: 28_800_000,
+    gainStepsDb: [0.0],
+    supportsOffsetTuning: false,
+    supportsDirectSampling: true,
+    notes: 'Bypass del sintonizador RF hacia el ADC I/Q del RTL2832U para recepción HF (0.5–28.8 MHz).',
+  },
+};
+
+export function getEffectiveTunerProfile(
+  tunerType: RtlTunerType,
+  detected?: Exclude<RtlTunerType, 'AUTO'>,
+): TunerProfile {
+  if (tunerType === 'AUTO') {
+    return TUNER_PROFILES[detected || 'R820T2'];
+  }
+  return TUNER_PROFILES[tunerType];
+}
