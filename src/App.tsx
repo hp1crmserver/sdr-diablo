@@ -192,10 +192,17 @@ export default function App() {
     refreshAudioOutputs();
   }, [refreshAudioOutputs]);
 
+  const lastFftTimeRef = useRef<number>(0);
+  const lastTelTimeRef = useRef<number>(0);
+
   // Process incoming real 8-bit interleaved I/Q bytes from WebUSB or rtl_tcp
   const handleIncomingIqBytes = useCallback(
     (bytes: Uint8Array, sourceDevice: SdrDeviceConfig) => {
-      fftBinsRef.current = computeFftFromIq(bytes, ui.fftSize);
+      const now = performance.now();
+      if (now - lastFftTimeRef.current >= 32) {
+        lastFftTimeRef.current = now;
+        fftBinsRef.current = computeFftFromIq(bytes, ui.fftSize);
+      }
 
       const vfo =
         sourceDevice.vfos.find((v) => v.id === sourceDevice.activeVfoId) ||
@@ -207,6 +214,8 @@ export default function App() {
         sourceDevice.sampleRateHz,
         vfo,
         sourceDevice.centerFreqHz,
+        sdrAudioEngine.getSampleRate(),
+        sdrAudioEngine.getBufferDriftError(),
         decoderPaused
           ? undefined
           : (frame) => {
@@ -214,7 +223,10 @@ export default function App() {
             },
       );
 
-      setTelemetry(nextTel);
+      if (now - lastTelTimeRef.current >= 80) {
+        lastTelTimeRef.current = now;
+        setTelemetry(nextTel);
+      }
 
       const isDigital =
         vfo.demodMode === 'DMR' ||
@@ -358,7 +370,7 @@ export default function App() {
       directSampling: 0,
       biasTee: false,
       offsetTuning: false,
-      vfos: [{ ...DEFAULT_VFO }],
+      vfos: [{ ...DEFAULT_VFO, demodMode: 'WFM', bandwidthHz: 180000 }],
       activeVfoId: DEFAULT_VFO.id,
     };
 

@@ -255,9 +255,9 @@ export class Rtl2832uController {
     await this.setI2cRepeater(true);
     try {
       await this.i2cWriteArray(profile.i2cAddr, 0x05, this.r82Shadow);
-      // Set IF frequency to 3.57 MHz and standard R82xx bandwidth/clock registers
-      await this.r82WriteMasked(profile.i2cAddr, 0x0a, 0x10, 0x0f);
-      await this.r82WriteMasked(profile.i2cAddr, 0x0b, 0x0b, 0xef);
+      // Configure 3.57 MHz IF wide passband (reg 0x0a keeps init cal code, 0x0b sets 3.57 MHz HPF corner)
+      await this.r82WriteMasked(profile.i2cAddr, 0x0b, 0x6b, 0xef);
+      await this.r82WriteMasked(profile.i2cAddr, 0x0c, 0x00, 0x20); // LNA top/VHF normal mode
     } finally {
       await this.setI2cRepeater(false);
     }
@@ -428,6 +428,7 @@ export class Rtl2832uController {
     await this.setI2cRepeater(true);
     try {
       if (this.tuner === 'R820T' || this.tuner === 'R820T2' || this.tuner === 'R828D') {
+        await this.setR82xxMux(targetRf);
         await this.tuneR82xxPll(targetRf + 3_570_000);
       } else {
         const profile = TUNER_PROFILES[this.tuner];
@@ -439,9 +440,49 @@ export class Rtl2832uController {
     }
   }
 
+  private async setR82xxMux(rfFreqHz: number): Promise<void> {
+    const profile = TUNER_PROFILES[this.tuner];
+    const i2c = profile.i2cAddr;
+    const freqMhz = rfFreqHz / 1_000_000;
+
+    // Band tracking filter & RF mux selection from librtlsdr tuner_r82xx.c
+    let openD = 0x08;
+    let rfMuxPloy = 0x02;
+    let tfC = 0xdf;
+
+    if (freqMhz >= 588) {
+      openD = 0x00;
+      rfMuxPloy = 0x80; // HPF high band
+      tfC = 0x00;
+    } else if (freqMhz >= 310) {
+      openD = 0x00;
+      rfMuxPloy = 0x41; // BPF mid band
+      tfC = freqMhz >= 450 ? 0x00 : 0x08;
+    } else {
+      openD = 0x08;
+      rfMuxPloy = 0x02; // LPF low band
+      if (freqMhz < 50) tfC = 0xdf;
+      else if (freqMhz < 65) tfC = 0xbe;
+      else if (freqMhz < 90) tfC = 0x9b;
+      else if (freqMhz < 120) tfC = 0x8a;
+      else if (freqMhz < 180) tfC = 0x4b;
+      else if (freqMhz < 250) tfC = 0x0b;
+      else tfC = 0x08;
+    }
+
+    await this.r82WriteMasked(i2c, 0x17, openD, 0x08);
+    await this.r82WriteMasked(i2c, 0x1a, rfMuxPloy, 0xc3);
+    await this.r82WriteMasked(i2c, 0x1b, tfC, 0xff);
+  }
+
   private async tuneR82xxPll(loFreqHz: number): Promise<void> {
     const profile = TUNER_PROFILES[this.tuner];
     const i2c = profile.i2cAddr;
+
+    // Enable PLL auto-tune (0x1a[3:2]=0) and nominal VCO current (0x12[7:5]=0x80)
+    await this.r82WriteMasked(i2c, 0x1a, 0x00, 0x0c);
+    await this.r82WriteMasked(i2c, 0x12, 0x80, 0xe0);
+
     let mixDiv = 2;
     let divNum = 0;
     const vcoMin = 1_770_000_000;
@@ -449,18 +490,56 @@ export class Rtl2832uController {
       mixDiv <<= 1;
       divNum++;
     }
-    const vcoFreq = loFreqHz * mixDiv;
-    const nint = Math.floor(vcoFreq / (2 * RTL_XTAL_FREQ));
-    const sdm = Math.floor(((vcoFreq % (2 * RTL_XTAL_FREQ)) * 65536) / (2 * RTL_XTAL_FREQ));
 
-    const ni = Math.floor((nint - 13) / 4);
-    const si = (nint - 13) % 4;
+    const writePllParams = async (dNum: number) => {
+      const mDiv = 2 << dNum;
+      const vcoFreq = loFreqHz * mDiv;
+      const twoXtal = 2 * RTL_XTAL_FREQ;
+      let nint = Math.floor(vcoFreq / twoXtal);
+      const rem = vcoFreq % twoXtal;
+      let sdm = Math.floor((rem * 65536 + RTL_XTAL_FREQ) / twoXtal);
+      if (sdm >= 65536) {
+        nint += 1;
+        sdm = 0;
+      }
 
-    await this.r82WriteMasked(i2c, 0x10, divNum << 5, 0xe0);
-    await this.r82WriteMasked(i2c, 0x12, sdm === 0 ? 0x08 : 0x00, 0x08);
-    await this.r82WriteMasked(i2c, 0x14, (si << 6) | (ni & 0x3f), 0xff);
-    await this.r82WriteMasked(i2c, 0x15, sdm & 0xff, 0xff);
-    await this.r82WriteMasked(i2c, 0x16, (sdm >> 8) & 0xff, 0xff);
+      const ni = Math.floor((nint - 13) / 4);
+      const si = (nint - 13) % 4;
+
+      await this.r82WriteMasked(i2c, 0x10, (dNum & 0x07) << 5, 0xe0);
+      await this.r82WriteMasked(i2c, 0x12, sdm === 0 ? 0x08 : 0x00, 0x08);
+      await this.r82WriteMasked(i2c, 0x14, ((si & 0x03) << 6) | (ni & 0x3f), 0xff);
+      await this.r82WriteMasked(i2c, 0x15, sdm & 0xff, 0xff);
+      await this.r82WriteMasked(i2c, 0x16, (sdm >> 8) & 0xff, 0xff);
+    };
+
+    await writePllParams(divNum);
+
+    // Check VCO fine-tune lock status (data[4] bit-reversed from I2C reg 0x00..0x04)
+    try {
+      const status = await this.i2cReadDirect(i2c, 5);
+      if (status.length >= 5) {
+        const b = status[4];
+        const rev4 =
+          ((b & 0x01) << 7) |
+          ((b & 0x02) << 5) |
+          ((b & 0x04) << 3) |
+          ((b & 0x08) << 1) |
+          ((b & 0x10) >> 1) |
+          ((b & 0x20) >> 3) |
+          ((b & 0x40) >> 5) |
+          ((b & 0x80) >> 7);
+        const vcoFineTune = (rev4 & 0x30) >> 4;
+        const vcoPowerRef = this.tuner === 'R828D' ? 1 : 2;
+        if (vcoFineTune > vcoPowerRef && divNum > 0) {
+          await writePllParams(divNum - 1);
+        } else if (vcoFineTune < vcoPowerRef && divNum < 5) {
+          await writePllParams(divNum + 1);
+        }
+      }
+    } catch {
+      // Non-fatal if status read skipped
+    }
   }
 
   public async setTunerGain(gainMode: 'manual' | 'agc', gainDb: number): Promise<void> {
@@ -519,9 +598,23 @@ export class Rtl2832uController {
     await this.writeReg(BLOCK_SYS, SYS_SYSINTE, 0x00, 1);
 
     const transferLoop = async () => {
+      // Queue 3 concurrent 64 KB bulk IN transfers so USB FIFO never stalls between JS frames
+      const queueDepth = 3;
+      const chunkBytes = 65536;
+      const pending: Array<Promise<{ data?: DataView; status: string }>> = [];
+
+      for (let i = 0; i < queueDepth; i++) {
+        pending.push(this.device.transferIn(1, chunkBytes));
+      }
+
       while (this.streaming && !this.abortController?.signal.aborted) {
         try {
-          const result = await this.device.transferIn(1, 16384);
+          const nextPromise = pending.shift()!;
+          // Immediately replenish queue before awaiting/processing to keep host controller busy
+          if (this.streaming && !this.abortController?.signal.aborted) {
+            pending.push(this.device.transferIn(1, chunkBytes));
+          }
+          const result = await nextPromise;
           if (result.status === 'ok' && result.data && result.data.byteLength > 0) {
             onIqBytes(new Uint8Array(result.data.buffer, result.data.byteOffset, result.data.byteLength));
           }
