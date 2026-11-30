@@ -17,6 +17,8 @@ concurrency:
 jobs:
   build-pages:
     runs-on: ubuntu-latest
+    outputs:
+      pages_ready: ${{ steps.check_pages.outputs.ready }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -27,29 +29,56 @@ jobs:
           node-version: "22"
 
       - name: Install dependencies
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund || npm install --no-audit --no-fund
-          else
-            npm install --no-audit --no-fund
-          fi
+        run: npm install --legacy-peer-deps --no-audit --no-fund
 
-      - name: Setup Pages
-        id: pages
-        uses: actions/configure-pages@v5
+      - name: TypeScript Lint
+        run: npm run lint
 
       - name: Build static frontend for GitHub Pages
-        env:
-          VITE_BASE_PATH: "./"
         run: |
-          npx vite build
+          npm run build:pages
+          rm -rf dist/assets/aistudio
           cp dist/index.html dist/404.html
           touch dist/.nojekyll
 
+      - name: Check GitHub Pages source configuration
+        id: check_pages
+        run: |
+          STATUS=$(curl -sS -o /tmp/pages.json -w "%{http_code}" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            "${{ github.api_url }}/repos/${{ github.repository }}/pages" || echo "000")
+          BUILD_TYPE=""
+          if [ "$STATUS" = "200" ]; then
+            BUILD_TYPE=$(node -e "const fs=require('fs');try{console.log(JSON.parse(fs.readFileSync('/tmp/pages.json','utf8')).build_type||'')}catch{}")
+          fi
+          if [ "$BUILD_TYPE" = "workflow" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### GitHub Pages pendiente de activar en modo GitHub Actions"
+              echo "El bundle estático se compiló correctamente, pero tu repositorio tiene Pages en modo \`${BUILD_TYPE:-desactivado}\`."
+              echo "Ve a **Settings → Pages → Build and deployment → Source** y selecciona **GitHub Actions**, luego ejecuta de nuevo este workflow."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Setup Pages
+        if: steps.check_pages.outputs.ready == 'true'
+        uses: actions/configure-pages@v5
+
       - name: Upload Pages artifact
+        if: steps.check_pages.outputs.ready == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: dist
+
+      - name: Upload static bundle artifact (backup)
+        if: steps.check_pages.outputs.ready != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdr-diablo-pages-dist
+          path: dist/
 
   deploy-pages:
     environment:
@@ -57,6 +86,7 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     needs: build-pages
+    if: needs.build-pages.outputs.pages_ready == 'true'
     steps:
       - name: Deploy to GitHub Pages
         id: deployment

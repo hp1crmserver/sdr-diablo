@@ -14,7 +14,6 @@ import {
 import { WsRtlTcpClient } from './drivers/wsRtlTcpClient';
 import {
   computeFftFromIq,
-  DEFAULT_BANDWIDTH_BY_MODE,
   formatFreqMHz,
   VfoDspProcessor,
 } from './dsp/realTimeDsp';

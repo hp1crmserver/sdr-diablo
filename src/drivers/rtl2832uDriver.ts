@@ -3,7 +3,6 @@ import { lookupUsbModelName, RTL_WEBUSB_FILTERS } from './rtlDeviceCatalog';
 import { TUNER_PROFILES } from './tunerDrivers';
 
 // USB Register Blocks (librtlsdr)
-const BLOCK_DEMOD = 0;
 const BLOCK_USB = 1;
 const BLOCK_SYS = 2;
 const BLOCK_I2C = 6;
